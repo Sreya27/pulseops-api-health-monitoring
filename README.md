@@ -165,16 +165,14 @@ Fixes so far, each found by reading the code and reproducing the behaviour:
 - **Frontend API target.** `.env.production` pointed at a remote hosted backend. It now uses the same-origin `/api/v1`, proxied by Nginx to the local backend.
 - **`LazyInitializationException` on project endpoints.** Response mapping called `project.getMonitors().size()` after the Hibernate session had closed. Instead of switching the relationship to `EAGER`, I added a `ProjectSummary` interface projection that computes `COUNT(m)` in the query (`LEFT JOIN … GROUP BY`). Read endpoints use the projection; write paths still use the entity.
 - **Monitor status was never DOWN.** The UI badge supported a DOWN state, but the API never exposed incident state. I added `hasOpenIncident` to `MonitorResponse` as derived read-model state (not a column on `Monitor`), computed via the existing `IncidentService` rule, and wired it through the dashboard and monitor list.
-- **Client-wide 10s HTTP timeout.** raised MAX_CHECK_TIMEOUT_SECONDS to 60s so the per-monitor timeout governs.
-- **Expected 4xx/5xx statuses are always reported as failures.** retrieve() throwing before the comparison, replaced with exchangeToMono, body released so the pooled connection returns, parameterized regression test added.
+- **Expected 4xx/5xx statuses were always reported as failures.** `MonitorWorker.processMonitor()` used `.retrieve().toBodilessEntity()`. `retrieve()` turns every 4xx/5xx into a `WebClientResponseException`, so `.block()` threw before the status was compared with `expectedStatusCode` — a monitor expecting `500` and getting `500` was marked DOWN, with a null status code recorded. Replaced with `exchangeToMono(r -> r.releaseBody().thenReturn(r.statusCode().value()))`, so every status is data to compare and the body is released so the pooled connection goes back. Added a parameterized regression test that fails on the old code, a `describeFailure()` helper for readable transport errors, and a try/catch inside `executor.submit(…)` so unexpected errors are logged instead of swallowed.
+- **Client-wide 10s HTTP timeout capped per-monitor values.** Found while tracing the bug above. `WebClientConfig` set a 10s `responseTimeout` and a `ReadTimeoutHandler` on every request, while `CreateMonitorRequest` allows `timeoutSeconds` up to 60 — so any monitor timeout above 10s was silently cut to 10s. Raised the client-wide limit to 60s (`MAX_CHECK_TIMEOUT_SECONDS`) so the per-monitor `Mono.timeout()` always applies first. `AlertService` shares the `WebClient.Builder` bean but keeps its own 5s limit, so it's unaffected.
 
 ## Known issues and roadmap
 
 Found during code review and being fixed now:
 
-- [x] **Expected 4xx/5xx statuses are always reported as failures.** The worker uses `WebClient.retrieve()`, which turns 4xx/5xx responses into exceptions before the expected-status comparison runs. So a monitor that expects `500` and gets `500` is marked DOWN.
 - [ ] **`intervalSeconds` is not enforced.** The scheduler uses a fixed cutoff, so every monitor is checked about every 30s whatever its configured interval.
-- [x] **Client-wide 10s HTTP timeout.** This silently caps per-monitor `timeoutSeconds` values above 10.
 - [ ] **Expired or invalid JWTs return 403 instead of 401.** No authentication entry point is configured, so the frontend can't tell "log in again" apart from "not allowed".
 - [ ] **The dashboard doesn't auto-refresh.** Status and "last checked" go stale until you reload.
 - [ ] **Some dashboard aggregates are wrong.** Recent checks only cover the first project, and uptime shows the worst project rather than overall uptime.
